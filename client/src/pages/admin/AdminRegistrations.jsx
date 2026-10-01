@@ -13,6 +13,7 @@ export default function AdminRegistrations() {
   const [page, setPage] = useState(1);
   const [filters, setFilters] = useState({});
   const [exporting, setExporting] = useState(null);
+  const [reminding, setReminding] = useState(false);
 
   const { registrations, total, totalPages, loading, error, load } = useAdminRegistrations();
 
@@ -38,6 +39,45 @@ export default function AdminRegistrations() {
       load({ ...filters, page });
     } catch {
       toast.error('Failed to update status.');
+    }
+  };
+
+  /**
+   * Chase every outstanding balance in one run.
+   *
+   * Sending these one registrant at a time is how delegates ended up never
+   * being reminded at all — several reported hearing nothing, and the mail log
+   * showed nothing had been sent to them. The confirmation names the number of
+   * people and the amount, because this emails real delegates.
+   */
+  const handleBulkReminders = async () => {
+    const unpaid = registrations.filter(
+      (r) => Number(r.balance_due ?? 0) > 0 && r.registration_status !== 'cancelled'
+    );
+    const owed = unpaid.reduce((sum, r) => sum + Number(r.balance_due || 0), 0);
+
+    const confirmed = window.confirm(
+      'Send a payment reminder to every registration with an outstanding balance?\n\n' +
+      `On this page that is ${unpaid.length} delegate(s) owing $${owed.toFixed(2)}, but the run covers ` +
+      'every unpaid registration, not just this page.\n\n' +
+      'Each one gets a secure link to pay their balance online.'
+    );
+    if (!confirmed) return;
+
+    setReminding(true);
+    try {
+      const { data } = await adminApi.sendBulkPaymentReminders();
+      if (data.failed > 0) {
+        toast.error(`${data.sent} sent, ${data.failed} failed. Check the server log for which.`, { duration: 8000 });
+        console.warn('[Bulk reminders] failures:', data.results.filter((r) => !r.sent));
+      } else {
+        toast.success(data.message, { duration: 6000 });
+      }
+      load({ ...filters, page });
+    } catch (err) {
+      toast.error(err.response?.data?.error || 'The reminder run could not be completed.');
+    } finally {
+      setReminding(false);
     }
   };
 
@@ -86,6 +126,14 @@ export default function AdminRegistrations() {
           <p className="text-gray-500 text-sm">{total} total registrations</p>
         </div>
         <div className="flex flex-wrap gap-2">
+          <button
+            onClick={handleBulkReminders}
+            disabled={reminding || !!exporting}
+            title="Email a secure payment link to everyone who still owes money"
+            className="btn-primary py-2 px-4 text-sm disabled:opacity-50"
+          >
+            {reminding ? 'Sending reminders…' : 'Remind all unpaid'}
+          </button>
           <button
             onClick={handleExportCsv}
             disabled={!!exporting}

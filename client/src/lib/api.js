@@ -53,6 +53,24 @@ export const registrationApi = {
 export const paymentApi = {
   initiate: (data) => api.post('/payments/initiate', data),
   poll: (paymentId) => api.get(`/payments/poll/${paymentId}`),
+
+  /**
+   * Read the balance behind an emailed pay link. The token is what authorises
+   * this — references run in sequence, so it is the token, not the reference,
+   * that stops anyone reading another delegate's record.
+   */
+  balanceByLink: (ref, token) =>
+    api.get(`/payments/balance/${encodeURIComponent(ref)}`, { params: { t: token } }),
+
+  /**
+   * Start a payment from an emailed pay link. Omit `amount` to settle the whole
+   * balance, or pass a smaller figure to pay an instalment — the server clamps
+   * it to what is actually owed either way.
+   */
+  payByLink: (ref, { token, paymentMethod, amount, currency, phone }) =>
+    api.post(`/payments/pay-link/${encodeURIComponent(ref)}`, {
+      t: token, paymentMethod, amount, currency, phone,
+    }),
   /**
    * Upload proof of a bank transfer. Paynow cannot take a direct transfer, so
    * the delegate sends the slip here and an admin confirms it by hand.
@@ -105,6 +123,20 @@ export const adminApi = {
   resendConfirmation: (id) => api.post(`/email/resend-confirmation/${id}`),
   resendPayment: (id) => api.post(`/email/resend-payment/${id}`),
   sendPaymentReminder: (id) => api.post(`/email/payment-reminder/${id}`),
+  /**
+   * Chase every outstanding balance in one run. Omit `registrantIds` for all
+   * unpaid registrations. Resolves with a per-registrant result list, so a
+   * partial run shows exactly who was reached.
+   */
+  sendBulkPaymentReminders: (registrantIds) =>
+    api.post(
+      '/email/payment-reminder/bulk',
+      registrantIds ? { registrantIds } : {},
+      // The server sends sequentially and spaces each message to stay inside
+      // Resend's rate limit, so chasing fifty delegates takes well over the
+      // 30s default. Timing out here would abandon a run that is still going.
+      { timeout: 10 * 60 * 1000 }
+    ),
 };
 
 export default api;

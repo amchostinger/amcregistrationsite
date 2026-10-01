@@ -9,6 +9,7 @@
  */
 
 const { officeLabel } = require('./registrationService');
+const { ensurePayToken, payLinkFor } = require('./payLinkService');
 
 const FROM = process.env.RESEND_FROM_EMAIL || 'AMC 2027 Conference <conference@africamethodistcouncil.org>';
 const ADMIN_EMAIL = process.env.ADMIN_NOTIFICATION_EMAIL || 'communications@africamethodistcouncil.org';
@@ -196,15 +197,51 @@ function balancePanel(registrant) {
     </table>`;
 }
 
+/**
+ * The "pay now" call to action.
+ *
+ * The link goes to the delegate's own balance page, not to /register — sending
+ * someone with an outstanding balance back to the registration form is how this
+ * system collected duplicate registrations instead of money. It needs a minted
+ * pay token, so callers must pass a registrant whose pay_token is loaded;
+ * without one we fall back to naming the reference and asking them to get in
+ * touch, which is useless but at least not wrong.
+ */
 function paymentInstructions(registrant) {
-  return `You can pay online with EcoCash, Visa or Mastercard through Paynow, or arrange a bank transfer.
-    Quote your reference <strong>${registrant.registration_ref}</strong> on any payment.
+  const amountLine = `You can pay online with EcoCash, Visa or Mastercard through Paynow, or arrange a bank transfer.
+    Quote your reference <strong>${registrant.registration_ref}</strong> on any payment.`;
+
+  if (!registrant.pay_token) {
+    return `${amountLine}<br/><br/>Reply to this email and we will send you a secure payment link.`;
+  }
+
+  return `${amountLine}
     <div style="margin-top:14px;">
-      <a href="${process.env.CLIENT_URL || 'https://amcconference2027.org'}/register?ref=${encodeURIComponent(registrant.registration_ref)}"
+      <a href="${payLinkFor(registrant)}"
          style="display:inline-block;background:#1e3a5f;color:#ffffff;text-decoration:none;font-weight:600;font-size:14px;padding:12px 22px;border-radius:6px;">
-        Complete your payment
+        Pay your balance now
       </a>
-    </div>`;
+    </div>
+    <p style="margin:12px 0 0;color:#777;font-size:12px;">
+      You can pay the full amount or part of it — whatever you pay is credited to your
+      registration straight away, and this link keeps working until the balance is clear.
+    </p>`;
+}
+
+/**
+ * Make sure a registrant carries a live pay token before their email is built.
+ *
+ * Mutates and returns the row so the template can read pay_token. Tokens are
+ * minted lazily because the column postdates most of the registrations in the
+ * table, and a delegate should never get a reminder with a dead link in it.
+ */
+async function withPayLink(registrant) {
+  if (registrant.pay_token) return registrant;
+  const token = await ensurePayToken(registrant.id).catch((err) => {
+    console.error('[EmailService] could not mint pay token:', err.message);
+    return null;
+  });
+  return token ? { ...registrant, pay_token: token } : registrant;
 }
 
 // ─── Email 1: Registration Received ──────────────────────────────────────────
@@ -214,7 +251,10 @@ function paymentInstructions(registrant) {
  * live balance, so a registrant who has already paid never receives a "payment
  * pending" notice from a re-send.
  */
-async function sendRegistrationConfirmation(registrant) {
+async function sendRegistrationConfirmation(registrantRow) {
+  // Mint the pay link before the body is built — an unpaid registration's
+  // "complete your payment" button depends on it.
+  const registrant = await withPayLink(registrantRow);
   const fullName = fullNameOf(registrant);
   const balance = balanceOf(registrant);
   const settled = balance <= 0;
@@ -261,7 +301,9 @@ async function sendRegistrationConfirmation(registrant) {
 
 // ─── Email 2: Payment Confirmed ───────────────────────────────────────────────
 
-async function sendPaymentConfirmation(registrant, payment) {
+async function sendPaymentConfirmation(registrantRow, payment) {
+  // A part payment still leaves a balance, and this email offers to settle it.
+  const registrant = await withPayLink(registrantRow);
   const fullName = fullNameOf(registrant);
   const balance = balanceOf(registrant);
 
@@ -332,7 +374,8 @@ async function sendPaymentConfirmation(registrant, payment) {
  * A standalone nudge for registrants still carrying a balance. Sent from the
  * admin panel's Email Actions, and by scripts/sendBackfillEmails.js.
  */
-async function sendPaymentReminder(registrant) {
+async function sendPaymentReminder(registrantRow) {
+  const registrant = await withPayLink(registrantRow);
   const fullName = fullNameOf(registrant);
   const balance = balanceOf(registrant);
 

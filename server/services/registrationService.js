@@ -4,6 +4,7 @@
  */
 
 const { query } = require('../config/db');
+const { ensurePayToken } = require('./payLinkService');
 
 const REF_PREFIX = 'AMC2027-';
 const REF_PAD = 5;
@@ -190,6 +191,17 @@ async function createRegistrant(data) {
       // registrations may have moved the sequence on by more than one.
       sequence = Math.max(sequence + 1, await nextRefSequence());
     }
+  }
+
+  // Mint the self-service payment token up front, so the confirmation email
+  // that goes out next already carries a working "pay my balance" link.
+  const [created] = await query('SELECT id FROM registrants WHERE registration_ref = ?', [ref]);
+  if (created.length) {
+    await ensurePayToken(created[0].id).catch((err) =>
+      // A missing token costs the delegate a link, not a registration — it is
+      // minted on demand at reminder time anyway, so never fail the sign-up.
+      console.error('[Registration] could not mint pay token:', err.message)
+    );
   }
 
   const [rows] = await query('SELECT * FROM registrants WHERE registration_ref = ?', [ref]);

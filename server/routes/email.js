@@ -1,6 +1,7 @@
 /**
  * routes/email.js
- * Admin "Email Actions" — re-send the transactional emails for a registrant.
+ * Admin "Email Actions" — re-send the transactional emails for a registrant,
+ * and chase every outstanding balance at once.
  *
  * Every action reads the registrant (and their payments) fresh from the
  * database at send time, so a re-sent email always reflects the record as it
@@ -91,6 +92,89 @@ router.post('/resend-payment/:registrantId', async (req, res, next) => {
     });
   } catch (err) {
     if (err.message?.startsWith('Resend:')) return mailError(res, err);
+    return next(err);
+  }
+});
+
+/**
+ * POST /api/email/payment-reminder/bulk
+ * body: { registrantIds?: number[], minBalance?: number }
+ *
+ * Remind everyone who still owes money, in one action.
+ *
+ * This exists because sending them one at a time meant people were simply
+ * missed — delegates reported never getting a reminder, and they were right:
+ * none had been sent. Pass `registrantIds` to chase a chosen few, or omit it to
+ * chase every unpaid, non-cancelled registration.
+ *
+ * Sends are sequential and spaced, because Resend rate-limits bursts and a
+ * rejected send here is a delegate who goes unchased. One failure never stops
+ * the run: every registrant gets its own result, so the admin can see exactly
+ * who was reached and retry only the rest.
+ *
+ * Registered before the /:registrantId route below: Express matches in
+ * definition order, and that pattern would otherwise capture "bulk" as an id.
+ */
+router.post('/payment-reminder/bulk', async (req, res, next) => {
+  try {
+    const { registrantIds, minBalance = 0.01 } = req.body || {};
+
+    const conditions = [
+      "COALESCE(registration_status, 'pending') <> 'cancelled'",
+      'COALESCE(balance_due, grand_total - COALESCE(amount_paid, 0)) >= ?',
+    ];
+    const params = [Number(minBalance) || 0.01];
+
+    if (Array.isArray(registrantIds) && registrantIds.length) {
+      const ids = registrantIds.map((id) => parseInt(id, 10)).filter((id) => Number.isInteger(id) && id > 0);
+      if (!ids.length) return res.status(422).json({ error: 'No valid registrant ids supplied.' });
+      conditions.push(`id IN (${ids.map(() => '?').join(',')})`);
+      params.push(...ids);
+    }
+
+    const [targets] = await query(
+      `SELECT * FROM registrants WHERE ${conditions.join(' AND ')} ORDER BY registration_ref`,
+      params
+    );
+
+    if (!targets.length) {
+      return res.json({ success: true, attempted: 0, sent: 0, failed: 0, results: [],
+        message: 'Nobody has an outstanding balance — no reminders were sent.' });
+    }
+
+    const results = [];
+    for (const registrant of targets) {
+      const balance = Math.max(0, Number(
+        registrant.balance_due ?? (Number(registrant.grand_total || 0) - Number(registrant.amount_paid || 0))
+      ));
+      try {
+        await emailService.sendPaymentReminder(registrant);
+        results.push({
+          id: registrant.id, ref: registrant.registration_ref,
+          email: registrant.email, balance, sent: true,
+        });
+      } catch (err) {
+        console.error(`[Email Action] bulk reminder failed for ${registrant.registration_ref}:`, err.message);
+        results.push({
+          id: registrant.id, ref: registrant.registration_ref,
+          email: registrant.email, balance, sent: false, error: err.message,
+        });
+      }
+      // Stay inside Resend's rate limit; the run is a background admin action,
+      // so a few seconds across fifty delegates costs nothing.
+      await new Promise((resolve) => setTimeout(resolve, 600));
+    }
+
+    const sent = results.filter((r) => r.sent).length;
+    return res.json({
+      success: true,
+      attempted: results.length,
+      sent,
+      failed: results.length - sent,
+      results,
+      message: `${sent} of ${results.length} payment reminder(s) sent.`,
+    });
+  } catch (err) {
     return next(err);
   }
 });

@@ -20,6 +20,7 @@ import Resources from './pages/Resources';
 import Venue from './pages/Venue';
 import Register from './pages/Register';
 import PaymentStatus from './pages/PaymentStatus.new';
+import PayBalance from './pages/PayBalance';
 import NotFound from './pages/NotFound';
 
 // Admin Pages
@@ -137,6 +138,20 @@ export default function App() {
               <Navbar />
               <main className="pt-20">
                 <Register />
+              </main>
+              <Footer />
+            </>
+          }
+        />
+        {/* Landing page for the "Pay your balance now" link in reminder emails.
+            The ?t= token in the URL is what authorises it. */}
+        <Route
+          path="/pay/:ref"
+          element={
+            <>
+              <Navbar />
+              <main className="pt-20">
+                <PayBalance />
               </main>
               <Footer />
             </>

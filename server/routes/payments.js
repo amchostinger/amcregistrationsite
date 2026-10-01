@@ -1,6 +1,8 @@
 /**
  * routes/payments.js
  * POST /api/payments/initiate        — Start a Paynow payment
+ * GET  /api/payments/balance/:ref    — Read a balance from an emailed pay link
+ * POST /api/payments/pay-link/:ref   — Pay a balance from an emailed pay link
  * GET  /api/payments/poll/:paymentId — Poll payment status
  * POST /api/payments/proof           — Upload proof of a bank transfer
  * POST /api/payments/paynow-result   — Paynow webhook (IPN)
@@ -12,8 +14,9 @@ const { body, validationResult } = require('express-validator');
 const { query } = require('../config/db');
 const paynowService = require('../services/paynowService');
 const emailService = require('../services/emailService');
-const { recalculateRegistrantTotals } = require('../services/registrationService');
+const { recalculateRegistrantTotals, syncRegistrantFinancials } = require('../services/registrationService');
 const { receiveProof, proofUrl } = require('../middleware/proofUpload');
+const { findByPayLink } = require('../services/payLinkService');
 
 const router = express.Router();
 
@@ -58,102 +61,233 @@ router.post('/initiate', initiateValidation, async (req, res, next) => {
       return res.status(409).json({ error: 'No outstanding balance due for this registration.' });
     }
 
-    // For bank transfers, skip Paynow and create payment record directly
-    if (paymentMethod === 'bank') {
-      const reference = `${registrant.registration_ref}-${Date.now()}`;
-      
-      await query(
-        `INSERT INTO payments (registrant_id, paynow_poll_url, paynow_reference, amount, currency, payment_method, status)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
-        [
-          registrant.id,
-          null,
-          reference,
-          amount,
-          currency,
-          paymentMethod,
-        ]
-      );
+    const result = await openPaymentAttempt({
+      registrant, amount, currency, paymentMethod, phone,
+      clientBaseUrl, serverBaseUrl,
+    });
 
-      const [payRows] = await query(
-        'SELECT id FROM payments WHERE paynow_reference = ? ORDER BY created_at DESC LIMIT 1',
-        [reference]
-      );
+    return res.json({ success: true, ...result });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
+    return next(err);
+  }
+});
 
-      return res.json({
-        success: true,
-        paymentId: payRows[0]?.id,
-        redirectUrl: null,
-        pollUrl: null,
-      });
-    }
+/**
+ * Open a payment attempt for a registrant and hand back what the browser needs
+ * to complete it.
+ *
+ * Shared by the in-registration payment step and the emailed pay link, so both
+ * record money the same way and the Paynow callback has one shape of row to
+ * credit. The payment row is written *before* Paynow is called: if the gateway
+ * then fails we have something to mark failed, and if it succeeds but the
+ * delegate never comes back, the IPN still finds a row to settle.
+ *
+ * Errors carry a `statusCode` so each caller can pass the gateway's verdict
+ * through to the delegate rather than flattening it into a 500.
+ *
+ * @param {object} opts
+ * @param {object} opts.registrant
+ * @param {number} opts.amount        — Already validated against the balance
+ * @param {string} opts.currency
+ * @param {string} opts.paymentMethod — 'bank' settles by hand; the rest go to Paynow
+ * @param {string} [opts.phone]
+ * @param {string} opts.clientBaseUrl
+ * @param {string} opts.serverBaseUrl
+ * @returns {Promise<{paymentId:number, redirectUrl:string|null, pollUrl:string|null}>}
+ */
+async function openPaymentAttempt({
+  registrant, amount, currency, paymentMethod, phone, clientBaseUrl, serverBaseUrl,
+}) {
+  const reference = `${registrant.registration_ref}-${Date.now()}`;
 
-    // Validate Paynow credentials first before attempting payment
-    if ((process.env.PAYNOW_INTEGRATION_ID === 'your_integration_id' || 
-         !process.env.PAYNOW_INTEGRATION_ID) ||
-        (process.env.PAYNOW_INTEGRATION_KEY === 'your_integration_key' || 
-         !process.env.PAYNOW_INTEGRATION_KEY)) {
-      return res.status(503).json({ 
-        error: 'Payment gateway is not configured. Please contact support.' 
-      });
-    }
-
-    // Create payment record FIRST to get paymentId (before calling Paynow)
-    const reference = `${registrant.registration_ref}-${Date.now()}`;
-    await query(
-      `INSERT INTO payments (registrant_id, paynow_reference, amount, currency, payment_method, status)
-       VALUES (?, ?, ?, ?, ?, 'pending')`,
+  // A bank transfer never touches Paynow — it is reconciled from the slip the
+  // delegate uploads, so the row is simply opened and left pending.
+  if (paymentMethod === 'bank') {
+    const [result] = await query(
+      `INSERT INTO payments (registrant_id, paynow_poll_url, paynow_reference, amount, currency, payment_method, status)
+       VALUES (?, NULL, ?, ?, ?, ?, 'pending')`,
       [registrant.id, reference, amount, currency, paymentMethod]
     );
+    return { paymentId: result.insertId, redirectUrl: null, pollUrl: null };
+  }
 
-    const [payRows] = await query(
-      'SELECT id FROM payments WHERE paynow_reference = ? ORDER BY created_at DESC LIMIT 1',
-      [reference]
-    );
+  if (!process.env.PAYNOW_INTEGRATION_ID ||
+      process.env.PAYNOW_INTEGRATION_ID === 'your_integration_id' ||
+      !process.env.PAYNOW_INTEGRATION_KEY ||
+      process.env.PAYNOW_INTEGRATION_KEY === 'your_integration_key') {
+    const err = new Error('Payment gateway is not configured. Please contact support.');
+    err.statusCode = 503;
+    throw err;
+  }
 
-    const paymentId = payRows[0]?.id;
+  const [inserted] = await query(
+    `INSERT INTO payments (registrant_id, paynow_reference, amount, currency, payment_method, status)
+     VALUES (?, ?, ?, ?, ?, 'pending')`,
+    [registrant.id, reference, amount, currency, paymentMethod]
+  );
+  const paymentId = inserted.insertId;
 
-    let paynowResult;
-    try {
-      paynowResult = await paynowService.initiatePayment({
-        registrant,
-        amount,
-        currency,
-        paymentMethod,
-        phone: phone || null,
-        paymentId, // Pass paymentId to include in redirect URL
-        reference,
-        clientUrl: clientBaseUrl,
-        serverUrl: serverBaseUrl,
-      });
-    } catch (err) {
-      console.error('[Paynow Error]', err.message);
-      // Recording the failure must never mask it: if this write fails the
-      // delegate should still get the 502 below, not an opaque 500.
-      await query(
-        `UPDATE payments SET status = 'failed', paynow_status_raw = ? WHERE id = ?`,
-        [String(err.message || 'Unknown gateway error').slice(0, 1000), paymentId]
-      ).catch((dbErr) => console.error('[Paynow Error] could not record failure:', dbErr.message));
-      return res.status(502).json({
-        success: false,
-        error: 'Payment gateway is temporarily unavailable. Please try again in a moment or choose bank transfer.',
-      });
+  let paynowResult;
+  try {
+    paynowResult = await paynowService.initiatePayment({
+      registrant, amount, currency, paymentMethod,
+      phone: phone || null,
+      paymentId, reference,
+      clientUrl: clientBaseUrl,
+      serverUrl: serverBaseUrl,
+    });
+  } catch (gatewayError) {
+    console.error('[Paynow Error]', gatewayError.message);
+    // Recording the failure must never mask it: if this write fails the
+    // delegate should still get the 502 below, not an opaque 500.
+    await query(
+      `UPDATE payments SET status = 'failed', paynow_status_raw = ? WHERE id = ?`,
+      [String(gatewayError.message || 'Unknown gateway error').slice(0, 1000), paymentId]
+    ).catch((dbErr) => console.error('[Paynow Error] could not record failure:', dbErr.message));
+
+    const err = new Error('Payment gateway is temporarily unavailable. Please try again in a moment or choose bank transfer.');
+    err.statusCode = 502;
+    throw err;
+  }
+
+  await query(
+    `UPDATE payments SET paynow_poll_url = ?, status = 'pending' WHERE id = ?`,
+    [paynowResult.pollUrl || null, paymentId]
+  );
+
+  return {
+    paymentId,
+    redirectUrl: paynowResult.redirectUrl,
+    pollUrl: paynowResult.pollUrl,
+  };
+}
+
+
+// ─── Emailed pay link ────────────────────────────────────────────────────────
+
+/**
+ * Resolve a pay link to a registrant and their live balance, or send the right
+ * refusal and return null.
+ *
+ * A bad reference and a bad token both come back as the same 404: the caller
+ * must not be able to tell a real registration with a wrong token from one that
+ * does not exist, or the link becomes a way to confirm who is registered.
+ */
+async function resolvePayLink(req, res) {
+  const registrant = await findByPayLink(req.params.ref, req.query.t || req.body?.t);
+  if (!registrant) {
+    res.status(404).json({ error: 'This payment link is not valid. Please use the link in your most recent email, or contact us.' });
+    return null;
+  }
+
+  // The balance is recomputed from the fee table and the payments ledger rather
+  // than read off the row, so a delegate never pays a figure that went stale
+  // when fees changed or an admin recorded a transfer by hand.
+  const totals = await recalculateRegistrantTotals({ id: registrant.id });
+  return { registrant, totals };
+}
+
+/**
+ * GET /api/payments/balance/:ref?t=<token>
+ *
+ * What the pay page shows before any money moves. Deliberately narrow: the
+ * delegate's own name and what they owe, and nothing else off the row — no
+ * phone, no address, no delegate roster — because this endpoint needs no login
+ * and its token may sit in a forwarded email for months.
+ */
+router.get('/balance/:ref', async (req, res, next) => {
+  try {
+    const resolved = await resolvePayLink(req, res);
+    if (!resolved) return undefined;
+    const { registrant, totals } = resolved;
+
+    return res.json({
+      ref: registrant.registration_ref,
+      firstName: registrant.first_name,
+      lastName: registrant.last_name,
+      category: registrant.category,
+      grandTotal: Number(totals.grandTotal),
+      amountPaid: Number(totals.amountPaid),
+      balanceDue: Math.max(0, Number(totals.balanceDue)),
+      settled: Math.max(0, Number(totals.balanceDue)) <= 0,
+      currency: 'USD',
+    });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+const payLinkValidation = [
+  body('paymentMethod').isIn(['ecocash','telecash','visa','mastercard','paynow','bank']).withMessage('Invalid payment method'),
+  body('currency').optional().isIn(['USD','ZWL']),
+  body('phone').optional().trim().isLength({ max: 30 }),
+  body('amount').optional().isFloat({ min: 1 }).withMessage('Amount must be at least 1'),
+];
+
+/**
+ * POST /api/payments/pay-link/:ref
+ * body: { t, paymentMethod, amount?, currency?, phone? }
+ *
+ * Start a payment from the emailed link. `amount` is optional — omitted, the
+ * delegate settles the lot; supplied, they pay an instalment. Either way the
+ * figure is clamped to the balance computed here, never taken on trust from the
+ * browser: the ledger accumulates payments, so a part payment reconciles on its
+ * own and the next reminder chases only what is left.
+ */
+router.post('/pay-link/:ref', payLinkValidation, async (req, res, next) => {
+  try {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) return res.status(422).json({ errors: errors.array() });
+
+    const resolved = await resolvePayLink(req, res);
+    if (!resolved) return undefined;
+    const { registrant, totals } = resolved;
+
+    const balance = Math.max(0, Number(totals.balanceDue));
+    if (balance <= 0) {
+      return res.status(409).json({ error: 'This registration is already paid in full. Nothing is outstanding.' });
     }
 
-    // Update payment record with Paynow URLs
-    await query(
-      `UPDATE payments SET paynow_poll_url = ?, status = 'pending' WHERE id = ?`,
-      [paynowResult.pollUrl || null, paymentId]
-    );
+    const { paymentMethod, currency = 'USD', phone } = req.body;
+
+    if (paymentMethod === 'telecash' && !phone) {
+      return res.status(422).json({ error: 'Phone number is required for Telecash payments.' });
+    }
+
+    // Round to cents before comparing, so a browser sending 399.999 cannot be
+    // treated as short of a 400.00 balance and leave a one-cent remainder that
+    // keeps the registration unconfirmed.
+    const requested = req.body.amount === undefined || req.body.amount === null || req.body.amount === ''
+      ? balance
+      : Math.round(Number(req.body.amount) * 100) / 100;
+
+    if (!Number.isFinite(requested) || requested <= 0) {
+      return res.status(422).json({ error: 'Enter an amount greater than zero.' });
+    }
+
+    const amount = Math.min(requested, balance);
+
+    const result = await openPaymentAttempt({
+      registrant,
+      amount,
+      currency,
+      paymentMethod,
+      phone,
+      clientBaseUrl: req.headers.origin || process.env.CLIENT_URL || 'http://localhost:5173',
+      serverBaseUrl: process.env.SERVER_URL || `${req.protocol}://${req.get('host')}`,
+    });
 
     return res.json({
       success: true,
-      paymentId: payRows[0]?.id,
-      redirectUrl: paynowResult.redirectUrl,
-      pollUrl: paynowResult.pollUrl,
+      ...result,
+      amount,
+      partial: amount < balance,
+      balanceAfter: Math.max(0, Math.round((balance - amount) * 100) / 100),
     });
   } catch (err) {
-    next(err);
+    if (err.statusCode) return res.status(err.statusCode).json({ success: false, error: err.message });
+    return next(err);
   }
 });
 
@@ -188,15 +322,13 @@ router.get('/poll/:paymentId', async (req, res, next) => {
       );
 
       // Update registrant financials and status based on cumulative payments
-      await query(
-        `UPDATE registrants
-         SET payment_status = CASE WHEN LEAST(grand_total, COALESCE(amount_paid, 0) + ?) >= grand_total THEN 'paid' ELSE payment_status END,
-             registration_status = CASE WHEN LEAST(grand_total, COALESCE(amount_paid, 0) + ?) >= grand_total THEN 'confirmed' ELSE registration_status END,
-             amount_paid = LEAST(grand_total, COALESCE(amount_paid, 0) + ?),
-             balance_due = GREATEST(0, grand_total - LEAST(grand_total, COALESCE(amount_paid, 0) + ?))
-         WHERE id = ?`,
-        [payment.amount, payment.amount, payment.amount, payment.amount, payment.registrant_id]
-      );
+      // Re-derive from the ledger rather than adding this payment onto the
+      // running total. Paynow retries its callback, and the poll endpoint can
+      // race it, so the same payment may be settled twice — summing the 'paid'
+      // rows gives the same answer however many times it runs, where an
+      // increment would credit the money twice. It also means a part payment
+      // leaves the registration 'pending' with the remainder still owed.
+      await syncRegistrantFinancials(payment.registrant_id);
 
       // Fetch registrant for email
       const [regRows] = await query('SELECT * FROM registrants WHERE id = ?', [payment.registrant_id]);
@@ -363,15 +495,13 @@ router.post('/paynow-result', express.urlencoded({ extended: false }), async (re
         `UPDATE payments SET status = 'paid', paynow_status_raw = ?, paid_at = NOW() WHERE id = ?`,
         [params.status, payment.id]
       );
-      await query(
-        `UPDATE registrants
-         SET payment_status = CASE WHEN LEAST(grand_total, COALESCE(amount_paid, 0) + ?) >= grand_total THEN 'paid' ELSE payment_status END,
-             registration_status = CASE WHEN LEAST(grand_total, COALESCE(amount_paid, 0) + ?) >= grand_total THEN 'confirmed' ELSE registration_status END,
-             amount_paid = LEAST(grand_total, COALESCE(amount_paid, 0) + ?),
-             balance_due = GREATEST(0, grand_total - LEAST(grand_total, COALESCE(amount_paid, 0) + ?))
-         WHERE id = ?`,
-        [payment.amount, payment.amount, payment.amount, payment.amount, payment.registrant_id]
-      );
+      // Re-derive from the ledger rather than adding this payment onto the
+      // running total. Paynow retries its callback, and the poll endpoint can
+      // race it, so the same payment may be settled twice — summing the 'paid'
+      // rows gives the same answer however many times it runs, where an
+      // increment would credit the money twice. It also means a part payment
+      // leaves the registration 'pending' with the remainder still owed.
+      await syncRegistrantFinancials(payment.registrant_id);
 
       const [regRows] = await query('SELECT * FROM registrants WHERE id = ?', [payment.registrant_id]);
       if (regRows.length) {
