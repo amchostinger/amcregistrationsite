@@ -908,6 +908,83 @@ router.delete('/resources/:id', async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// ─── FRATERNAL GREETINGS CRUD ─────────────────────────────────────────────────
+
+const GREETING_CATEGORIES = ['methodist_leader', 'partner_church', 'organization'];
+const greetingCategory = (v) => (GREETING_CATEGORIES.includes(v) ? v : 'methodist_leader');
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Validates and normalises a greeting body; returns { error } or { values }. */
+function greetingValues(body) {
+  const { sender_name, sender_title, organization, country, category, message,
+          photo_url, attachment_url, received_on, published, display_order } = body;
+  if (!sender_name || !String(sender_name).trim()) return { error: 'Sender name is required' };
+  // The editor emits markup even when empty, so check for actual text.
+  if (!message || !String(message).replace(/<[^>]*>|&nbsp;|\s/g, '')) return { error: 'Message is required' };
+  return {
+    values: [
+      String(sender_name).trim(), String(sender_title || '').trim(), String(organization || '').trim(),
+      String(country || '').trim(), greetingCategory(category), String(message),
+      photo_url || '', attachment_url || '',
+      DATE_ONLY_RE.test(received_on || '') ? received_on : null,
+      published === false ? 0 : 1, Number(display_order) || 0,
+    ],
+  };
+}
+
+router.get('/greetings', async (req, res, next) => {
+  try {
+    const [rows] = await query(
+      `SELECT id, sender_name, sender_title, organization, country, category, message,
+              photo_url, attachment_url, DATE_FORMAT(received_on, '%Y-%m-%d') AS received_on,
+              published, display_order, created_at, updated_at
+       FROM fraternal_greetings
+       ORDER BY display_order ASC, received_on DESC, id DESC`
+    );
+    res.json(rows);
+  } catch (err) { next(err); }
+});
+
+router.post('/greetings', async (req, res, next) => {
+  try {
+    const { error, values } = greetingValues(req.body);
+    if (error) return res.status(400).json({ error });
+
+    const [result] = await query(
+      `INSERT INTO fraternal_greetings (sender_name, sender_title, organization, country, category, message,
+                                        photo_url, attachment_url, received_on, published, display_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      values
+    );
+    await auditLog(adminRef(req), 'create', 'fraternal_greetings', result.insertId, values[0]);
+    res.status(201).json({ id: result.insertId });
+  } catch (err) { next(err); }
+});
+
+router.put('/greetings/:id', async (req, res, next) => {
+  try {
+    const { error, values } = greetingValues(req.body);
+    if (error) return res.status(400).json({ error });
+
+    await query(
+      `UPDATE fraternal_greetings SET sender_name=?, sender_title=?, organization=?, country=?, category=?,
+              message=?, photo_url=?, attachment_url=?, received_on=?, published=?, display_order=?
+       WHERE id=?`,
+      [...values, req.params.id]
+    );
+    await auditLog(adminRef(req), 'update', 'fraternal_greetings', req.params.id, values[0]);
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+router.delete('/greetings/:id', async (req, res, next) => {
+  try {
+    await query('DELETE FROM fraternal_greetings WHERE id=?', [req.params.id]);
+    await auditLog(adminRef(req), 'delete', 'fraternal_greetings', req.params.id, null);
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
 // ─── AWARD CATEGORIES CRUD ────────────────────────────────────────────────────
 
 router.get('/award-categories', async (req, res, next) => {

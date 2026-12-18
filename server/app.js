@@ -20,6 +20,7 @@ const hotelsRouter = require('./routes/hotels');
 const uploadsRouter = require('./routes/uploads');
 const resourcesRouter = require('./routes/resources');
 const awardsRouter = require('./routes/awards');
+const greetingsRouter = require('./routes/greetings');
 const errorHandler = require('./middleware/errorHandler');
 
 const app = express();
@@ -76,6 +77,7 @@ app.use('/api/hotels', hotelsRouter);
 app.use('/api/uploads', uploadsRouter);
 app.use('/api/resources', resourcesRouter);
 app.use('/api/awards', awardsRouter);
+app.use('/api/greetings', greetingsRouter);
 
 // ─── 404 Handler ──────────────────────────────────────────────────────────────
 app.use((req, res) => {
