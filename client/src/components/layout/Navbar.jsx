@@ -15,6 +15,7 @@ const NAV_LINKS = [
   { to: "/schedule", label: "Schedule" },
   { to: "/speakers", label: "Speakers" },
   { to: "/resources", label: "Resources" },
+  { to: "/greetings", label: "Greetings" },
   { to: "/venue",    label: "Venue" },
   { to: "/hotels",   label: "Hotels" },
 ];
@@ -51,7 +52,7 @@ export default function Navbar() {
           {/* Brand */}
           <Link to="/" className="flex items-center gap-3 group flex-shrink-0">
             <BrandMark size={40} textClass="text-xs" />
-            <div className="hidden sm:block">
+            <div className="hidden sm:block lg:hidden xl:block">
               <div style={{ fontFamily: "Cinzel, serif" }} className="text-white text-[11px] font-semibold tracking-widest uppercase leading-none">Africa Methodist Council</div>
               <div className="text-gold text-[10px] tracking-[0.2em] mt-0.5 font-body">Conference 2027</div>
             </div>
@@ -65,7 +66,7 @@ export default function Navbar() {
                 to={link.to}
                 end={link.exact}
                 className={({ isActive }) =>
-                  `relative px-4 py-2 text-[13px] font-semibold font-body tracking-wide transition-all duration-200 rounded-lg ${
+                  `relative px-2.5 xl:px-4 py-2 text-[13px] font-semibold font-body tracking-wide transition-all duration-200 rounded-lg ${
                     isActive
                       ? "text-gold bg-white/5"
                       : "text-white/75 hover:text-white hover:bg-white/8"

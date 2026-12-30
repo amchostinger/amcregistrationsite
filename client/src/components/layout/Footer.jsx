@@ -11,6 +11,7 @@ const LINKS = [
   { to: "/schedule", label: "Program Schedule" },
   { to: "/speakers", label: "Speakers" },
   { to: "/resources", label: "Resources" },
+  { to: "/greetings", label: "Fraternal Greetings" },
   { to: "/hotels",   label: "Hotels" },
   { to: "/venue",    label: "Venue & Travel" },
   { to: "/register", label: "Register Now" },

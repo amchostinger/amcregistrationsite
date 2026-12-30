@@ -17,6 +17,7 @@ import Schedule from './pages/Schedule';
 import Speakers from './pages/Speakers';
 import Hotels from './pages/Hotels';
 import Resources from './pages/Resources';
+import Greetings from './pages/Greetings';
 import Venue from './pages/Venue';
 import Register from './pages/Register';
 import PaymentStatus from './pages/PaymentStatus.new';
@@ -31,6 +32,7 @@ import AdminPayments from './pages/admin/AdminPayments';
 import AdminSettings from './pages/admin/AdminSettings';
 import AdminSpeakers from './pages/admin/AdminSpeakers';
 import AdminResources from './pages/admin/AdminResources';
+import AdminGreetings from './pages/admin/AdminGreetings';
 import AdminAwards from './pages/admin/AdminAwards';
 import AdminSchedule from './pages/admin/AdminSchedule';
 import AdminHotels from './pages/admin/AdminHotels';
@@ -132,6 +134,18 @@ export default function App() {
           }
         />
         <Route
+          path="/greetings"
+          element={
+            <>
+              <Navbar />
+              <main className="pt-20">
+                <Greetings />
+              </main>
+              <Footer />
+            </>
+          }
+        />
+        <Route
           path="/register"
           element={
             <>
@@ -185,6 +199,7 @@ export default function App() {
           <Route path="payments" element={<AdminPayments />} />
           <Route path="speakers" element={<AdminSpeakers />} />
           <Route path="resources" element={<AdminResources />} />
+          <Route path="greetings" element={<AdminGreetings />} />
           <Route path="awards" element={<AdminAwards />} />
           <Route path="schedule" element={<AdminSchedule />} />
           <Route path="hotels" element={<AdminHotels />} />
